@@ -1,0 +1,6 @@
+PASS  3 events by hand: costs [24.0, 4.3, 100.0], trust [0.86, 0.817, 0.817], total 128.3
+PASS  fast code = simple code: 20 histories give the same cost both ways
+PASS  fixed trust, simulation: best threshold 5%, theory says 5.0%
+PASS  fixed trust, no flood luck: best threshold 5.0%, theory says 5.0%
+PASS  flood chances are Beta: average 0.100 (theory 0.100); biggest gap to numpy's own Beta 0.0011
+PASS  survey maths finds a hidden d: hid 0.15, found 0.145 (made-up test data)
