@@ -1,0 +1,1146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cry Wolf: the code</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="report code">
+<p class="no-print"><a href="index.html">Back to the website</a></p>
+<h1>The code</h1>
+<p>Start with <code>settings.py</code> (every assumption) and <code>cry_wolf/model.py</code> (the maths). Tap a file to open it. AI wrote the code.</p>
+<details open><summary>settings.py</summary><pre>&quot;&quot;&quot;
+settings.py - every number in the project lives here.
+
+*** THESE NUMBERS ARE ASSUMPTIONS, NOT MEASUREMENTS. ***
+We chose them so we could study the question. They do not describe a real city.
+Change a number, save, and run:  python run_all.py
+&quot;&quot;&quot;
+
+# ---------- How floods and forecasts behave ----------
+FLOOD_AVERAGE = 0.10       # ASSUMPTION: 10% of events become a flood, on average
+FORECAST_SPREAD = 5.0      # ASSUMPTION: 0.5 + 4.5, so p comes from Beta(0.5, 4.5).
+                           #   Smaller = chances nearer 0 or 1 = a MORE accurate forecast.
+                           #   Bigger  = chances all near 10%  = a LESS accurate forecast.
+
+# ---------- How trust behaves ----------
+TRUST_START = 0.8          # ASSUMPTION: 80% of people act on the first warning
+TRUST_REGAINED = 0.3       # ASSUMPTION: a correct warning wins back 30% of the missing trust
+TRUST_LOST = 0.05          # ASSUMPTION: a false alarm loses 5% of trust. This is &quot;d&quot;.
+TRUST_LOST_TRY = [0, 0.02, 0.05, 0.1, 0.2]     # the values of d we compare
+
+# ---------- Costs (per person, in made-up &quot;cost points&quot;) ----------
+COST_ACT = 5               # ASSUMPTION: cost of acting on a warning (leaving work, moving things)
+COST_FLOOD = 100           # ASSUMPTION: cost of being unprotected in a flood
+
+# ---------- How big the experiment is ----------
+SIMULATIONS = 2000         # how many made-up histories (the task needs at least 500)
+WHAT_IF_SIMULATIONS = 10000 # more histories here, because small differences need less luck
+EVENTS = 400               # events in each history
+THRESHOLDS = [i / 100 for i in range(0, 61)]   # try 0%, 1%, 2% ... 60%
+RANDOM_SEED = 2026         # the same seed gives the same random events every time
+
+# ---------- &quot;What changes the answer&quot;: the low and high value for each number ----------
+# To be fair, every number is HALVED and DOUBLED. (Starting trust stops at 1.0 = everyone.)
+WHAT_IF = {
+    &quot;TRUST_LOST&quot;:      (0.025, 0.1),
+    &quot;TRUST_REGAINED&quot;:  (0.15, 0.6),
+    &quot;TRUST_START&quot;:     (0.4, 1.0),
+    &quot;COST_ACT&quot;:        (2.5, 10),
+    &quot;COST_FLOOD&quot;:      (50, 200),
+    &quot;FLOOD_AVERAGE&quot;:   (0.05, 0.20),
+    &quot;FORECAST_SPREAD&quot;: (2.5, 10),
+}
+
+# ---------- Survey ----------
+SURVEY_MIN_PEOPLE = 5      # with fewer people than this we don&#x27;t estimate d
+</pre></details>
+<details><summary>cry_wolf/model.py</summary><pre>&quot;&quot;&quot;
+model.py - the maths of the flood-warning model.
+
+One event:
+  1. The forecast gives a flood chance p.
+  2. If p is at or above the threshold, the city sends a warning.
+  3. A share T of people trust it and act. Acting costs COST_ACT each.
+  4. If a flood comes, everyone who did not act costs COST_FLOOD each.
+  5. Trust goes up after a correct warning and down after a false alarm.
+&quot;&quot;&quot;
+import numpy as np
+
+import settings
+
+NAMES = [&quot;FLOOD_AVERAGE&quot;, &quot;FORECAST_SPREAD&quot;, &quot;TRUST_START&quot;, &quot;TRUST_REGAINED&quot;,
+         &quot;TRUST_LOST&quot;, &quot;COST_ACT&quot;, &quot;COST_FLOOD&quot;]
+
+
+def get_params(**changes):
+    &quot;&quot;&quot;The model&#x27;s numbers from settings.py, with any changes we want to try.&quot;&quot;&quot;
+    params = {name: getattr(settings, name) for name in NAMES}
+    params.update(changes)
+    return params
+
+
+def next_trust(trust, flood, params):
+    &quot;&quot;&quot;Trust after a warning was sent.&quot;&quot;&quot;
+    if flood:
+        return trust + params[&quot;TRUST_REGAINED&quot;] * (1 - trust)   # correct warning
+    return trust - params[&quot;TRUST_LOST&quot;] * trust                 # false alarm
+
+
+def run_one_history(chances, floods, threshold, params):
+    &quot;&quot;&quot;Simple version: one history, one event at a time. Easy to read and check by hand.&quot;&quot;&quot;
+    trust = params[&quot;TRUST_START&quot;]
+    rows = []
+    for p, flood in zip(chances, floods):
+        warned = p &gt;= threshold
+        acting = trust if warned else 0.0
+        cost = acting * params[&quot;COST_ACT&quot;]
+        if flood:
+            cost += (1 - acting) * params[&quot;COST_FLOOD&quot;]
+        trust_before = trust
+        if warned:
+            trust = next_trust(trust, flood, params)
+        rows.append({&quot;p&quot;: float(p), &quot;flood&quot;: bool(flood), &quot;warned&quot;: bool(warned),
+                     &quot;trust_before&quot;: trust_before, &quot;cost&quot;: cost, &quot;trust_after&quot;: trust})
+    return rows
+
+
+def beta_from_luck(luck, a, b, points=20001):
+    &quot;&quot;&quot;
+    Turn even random numbers (0 to 1) into Beta(a, b) flood chances.
+
+    How: build a table of &quot;what share of chances are below p?&quot;, then read it backwards.
+    We use x = p to the power a, because the Beta curve shoots up to infinity at p = 0
+    when a is below 1, but in x it is a smooth curve that is easy to add up. Needs b &gt;= 1.
+    &quot;&quot;&quot;
+    if b &lt; 1:
+        raise ValueError(&quot;beta_from_luck needs b &gt;= 1; choose a bigger FORECAST_SPREAD&quot;)
+    x = np.linspace(0, 1, points)
+    height = (1 - x ** (1 / a)) ** (b - 1)
+    share_below = np.concatenate([[0], np.cumsum((height[1:] + height[:-1]) / 2)])
+    share_below /= share_below[-1]
+    return np.interp(luck, share_below, x) ** (1 / a)
+
+
+def make_events(params, simulations=None, events=None, seed=None):
+    &quot;&quot;&quot;Random flood chances, and whether each flood happens. Shape: (simulations, events).&quot;&quot;&quot;
+    rng = np.random.default_rng(settings.RANDOM_SEED if seed is None else seed)
+    shape = (simulations or settings.SIMULATIONS, events or settings.EVENTS)
+    luck_chance, luck_flood = rng.random(shape), rng.random(shape)
+    a = params[&quot;FLOOD_AVERAGE&quot;] * params[&quot;FORECAST_SPREAD&quot;]          # 0.5
+    b = (1 - params[&quot;FLOOD_AVERAGE&quot;]) * params[&quot;FORECAST_SPREAD&quot;]    # 4.5
+    chances = beta_from_luck(luck_chance, a, b)
+    floods = luck_flood &lt; chances           # the flood happens with chance p
+    return chances, floods
+
+
+def run_all_thresholds(chances, floods, params, thresholds=None):
+    &quot;&quot;&quot;
+    Fast version: every history and every threshold at once.
+    Every threshold sees the SAME events, so the comparison is fair.
+    &quot;&quot;&quot;
+    thresholds = np.array(settings.THRESHOLDS if thresholds is None else thresholds, float)
+    sims, events = chances.shape
+    trust = np.full((sims, len(thresholds)), float(params[&quot;TRUST_START&quot;]))
+    cost = np.zeros_like(trust)
+    unprotected = np.zeros_like(trust)
+    warnings = np.zeros_like(trust)
+    false_alarms = np.zeros_like(trust)
+    trust_sum = np.zeros_like(trust)
+    for e in range(events):
+        warned = chances[:, e, None] &gt;= thresholds
+        flood = floods[:, e, None]
+        acting = np.where(warned, trust, 0.0)
+        cost += acting * params[&quot;COST_ACT&quot;] + flood * (1 - acting) * params[&quot;COST_FLOOD&quot;]
+        unprotected += flood * (1 - acting)
+        warnings += warned
+        false_alarms += warned &amp; ~flood
+        up = trust + params[&quot;TRUST_REGAINED&quot;] * (1 - trust)
+        down = trust - params[&quot;TRUST_LOST&quot;] * trust
+        trust = np.where(warned, np.where(flood, up, down), trust)
+        trust_sum += trust
+    return {
+        &quot;thresholds&quot;: thresholds,
+        &quot;cost&quot;: cost,                       # total cost per person, one row per history
+        &quot;unprotected&quot;: unprotected,         # floods x share unprotected, added up
+        &quot;floods&quot;: floods.sum(axis=1),
+        &quot;warnings&quot;: warnings,
+        &quot;false_alarms&quot;: false_alarms,
+        &quot;average_trust&quot;: trust_sum / events,
+    }
+
+
+def best_index(result):
+    &quot;&quot;&quot;Which threshold has the lowest average total cost?&quot;&quot;&quot;
+    return int(np.argmin(result[&quot;cost&quot;].mean(axis=0)))
+
+
+def share_unprotected(result):
+    &quot;&quot;&quot;Of all people caught in floods, the share who were unprotected (per threshold).&quot;&quot;&quot;
+    return result[&quot;unprotected&quot;].sum(axis=0) / result[&quot;floods&quot;].sum()
+</pre></details>
+<details><summary>run_all.py</summary><pre>&quot;&quot;&quot;
+Reruns the whole project:   python run_all.py
+&quot;&quot;&quot;
+import sys
+import time
+
+
+def main():
+    start = time.time()
+    try:
+        import matplotlib, numpy  # noqa: F401
+    except ImportError:
+        sys.exit(&quot;numpy or matplotlib is missing. README.md, step 1, shows how to set up Python.&quot;)
+    import settings
+    from cry_wolf import charts, checks, experiments, report, survey, website
+
+    print(&quot;1/6  Checking the model...&quot;)
+    lines, ok = checks.run()
+    print(&quot;     &quot; + &quot;\n     &quot;.join(lines))
+    experiments.RESULTS.mkdir(exist_ok=True)
+    (experiments.RESULTS / &quot;checks.txt&quot;).write_text(&quot;\n&quot;.join(lines) + &quot;\n&quot;, encoding=&quot;utf-8&quot;)
+    if not ok:
+        sys.exit(&quot;A check failed, so I stopped. No new results were written.&quot;)
+
+    print(&quot;2/6  Reading survey.csv...&quot;)
+    try:
+        answers = survey.read()
+    except ValueError as problem:
+        sys.exit(f&quot;     {problem}&quot;)
+    estimate = survey.estimate(answers)
+    print(f&quot;     {len(answers)} people. &quot; + (f&quot;d is about {estimate[&#x27;d&#x27;]:.3f}&quot; if estimate else
+          f&quot;Not enough to estimate d (it needs {settings.SURVEY_MIN_PEOPLE} people).&quot;))
+
+    print(f&quot;3/6  Running {settings.SIMULATIONS} simulations of {settings.EVENTS} events, many times...&quot;)
+    out = experiments.run_everything(estimate[&quot;d&quot;] if estimate else None)
+    experiments.save_tables(out)
+
+    print(&quot;4/6  Drawing the charts...&quot;)
+    ends = charts.draw_all(out)
+
+    print(&quot;5/6  Writing report.md and explain-to-me.md...&quot;)
+    report.write(report.values(out, ends, answers, estimate))
+
+    print(&quot;6/6  Updating the website...&quot;)
+    website.build(out[&quot;main&quot;][&quot;best&quot;])
+
+    m = out[&quot;main&quot;]
+    print(f&quot;\nCheapest threshold: {m[&#x27;best&#x27;]:.0%} (cost {m[&#x27;best_cost&#x27;]:,.0f} points per person). &quot;
+          f&quot;The simple rule says {m[&#x27;simple&#x27;]:.0%} (cost {m[&#x27;best_cost&#x27;] + out[&#x27;gap&#x27;][&#x27;mean&#x27;]:,.0f}).&quot;)
+    print(f&quot;Done in {time.time() - start:.0f} seconds. Open report.md, the charts folder or site/index.html.&quot;)
+
+
+if __name__ == &quot;__main__&quot;:      # needed so the helper processes don&#x27;t start the whole program again
+    main()
+</pre></details>
+<details><summary>test_site.py</summary><pre>&quot;&quot;&quot;
+Checks that the website and the Python model agree:   python test_site.py
+
+It needs Node.js (https://nodejs.org), which runs the website&#x27;s own JavaScript here.
+Run  python run_all.py  first, so the website files are up to date.
+&quot;&quot;&quot;
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+import settings
+from cry_wolf import model, website
+
+SITE = Path(__file__).resolve().parent / &quot;site&quot;
+TRY_D = [0, 0.02, 0.05, 0.1, 0.13, 0.2]      # trust lost: all values in the report, and one more
+SAME = {&quot;cost&quot;: &quot;cost&quot;, &quot;warnings&quot;: &quot;warnings&quot;, &quot;falseAlarms&quot;: &quot;false_alarms&quot;, &quot;trust&quot;: &quot;average_trust&quot;}
+
+RUN_JS = &quot;&quot;&quot;
+const m = require(&quot;./model.js&quot;), data = require(&quot;./data.js&quot;);
+const job = JSON.parse(require(&quot;fs&quot;).readFileSync(0, &quot;utf8&quot;));
+const events = m.unpackEvents(data.events);
+const grid = job.d.map(d =&gt; data.thresholds.map((_, i) =&gt; m.runModel(events, i, d, data.settings)));
+const hand = m.runModel(m.unpackEvents(job.hand), 10, 0.05, { ...data.settings, ...job.handSettings });
+const { events: _, ...rest } = data;
+console.log(JSON.stringify({ grid, hand, data: rest, count: events.length }));
+&quot;&quot;&quot;
+
+
+def main():
+    if not shutil.which(&quot;node&quot;):
+        sys.exit(&quot;This test needs Node.js. Get it from https://nodejs.org and try again.&quot;)
+    if not (SITE / &quot;data.js&quot;).exists():
+        sys.exit(&quot;site/data.js is missing. Run  python run_all.py  first.&quot;)
+    results = []
+
+    def check(name, ok, detail=&quot;&quot;):
+        results.append(ok)
+        print(f&quot;{&#x27;PASS&#x27; if ok else &#x27;FAIL&#x27;}  {name}{&#x27;: &#x27; + detail if detail else &#x27;&#x27;}&quot;)
+
+    # The same 3 events that the report works out by hand: 30% flood, 20% no flood, 4% flood.
+    hand = website.pack_events(np.array([0.30, 0.20, 0.04]), np.array([True, False, True]))
+    hand_settings = {&quot;EVENTS&quot;: 3, &quot;TRUST_START&quot;: 0.8, &quot;TRUST_REGAINED&quot;: 0.3, &quot;COST_ACT&quot;: 5, &quot;COST_FLOOD&quot;: 100}
+    job = {&quot;d&quot;: TRY_D, &quot;hand&quot;: hand, &quot;handSettings&quot;: hand_settings}
+    done = subprocess.run([&quot;node&quot;, &quot;-e&quot;, RUN_JS], cwd=SITE, input=json.dumps(job),
+                          capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(&quot;The website&#x27;s JavaScript stopped with an error:\n&quot; + done.stderr)
+    js = json.loads(done.stdout)
+
+    # 1. Same settings.
+    params = model.get_params()
+    check(&quot;same settings&quot;, js[&quot;data&quot;][&quot;settings&quot;] == {**params, &quot;EVENTS&quot;: settings.EVENTS}
+          and js[&quot;data&quot;][&quot;thresholds&quot;] == settings.THRESHOLDS)
+    check(&quot;same number of events&quot;, js[&quot;count&quot;] == settings.SIMULATIONS * settings.EVENTS, f&quot;{js[&#x27;count&#x27;]:,}&quot;)
+
+    # 2. Same answers, for every threshold on the slider.
+    chances, floods = model.make_events(params)
+    biggest, compared, best = 0.0, 0, None
+    for d, row in zip(TRY_D, js[&quot;grid&quot;]):
+        py = model.run_all_thresholds(chances, floods, model.get_params(TRUST_LOST=d))
+        expected = {name: py[key].mean(axis=0) for name, key in SAME.items()}
+        expected[&quot;unprotected&quot;] = model.share_unprotected(py)
+        for name, values in expected.items():
+            web = np.array([r[name] for r in row])
+            biggest = max(biggest, float(np.max(np.abs(web - values) / np.maximum(np.abs(values), 1))))
+            compared += len(values)
+        if d == settings.TRUST_LOST:
+            best = settings.THRESHOLDS[model.best_index(py)]
+    check(&quot;same answers as Python&quot;, biggest &lt; 1e-9, f&quot;{compared:,} numbers compared, biggest gap {biggest:.0e}&quot;)
+
+    # 3. The 3 events by hand.
+    check(&quot;3 events by hand&quot;, abs(js[&quot;hand&quot;][&quot;cost&quot;] - 128.3) &lt; 1e-9, f&quot;total cost {js[&#x27;hand&#x27;][&#x27;cost&#x27;]:.1f}&quot;)
+
+    # 4. The numbers written in the page&#x27;s sentences.
+    page = (SITE / &quot;index.html&quot;).read_text(encoding=&quot;utf-8&quot;)
+    right = {&quot;best&quot;: f&quot;{best:.0%}&quot; if best is not None else None,
+             &quot;simple&quot;: f&quot;{params[&#x27;COST_ACT&#x27;] / params[&#x27;COST_FLOOD&#x27;]:.0%}&quot;}
+    written = re.findall(r&#x27;data-check=&quot;(\w+)&quot;&gt;([^&lt;]+)&lt;&#x27;, page)
+    check(&quot;numbers in the text&quot;, len(written) &gt;= 3 and all(right[k] == v for k, v in written)
+          and f&quot;{js[&#x27;data&#x27;][&#x27;best&#x27;]:.0%}&quot; == right[&quot;best&quot;],
+          &quot;, &quot;.join(f&quot;{k} {v}&quot; for k, v in sorted(set(written))))
+
+    # 5. The page is complete.
+    links = [x for x in re.findall(r&#x27;(?:href|src)=&quot;([^&quot;]+)&quot;&#x27;, page) if not x.startswith((&quot;data:&quot;, &quot;http&quot;))]
+    missing = [x for x in links if not (SITE / x).exists()]
+    check(&quot;no broken links&quot;, not missing, &quot;, &quot;.join(missing) or f&quot;{len(links)} files found&quot;)
+    check(&quot;says it is a student model&quot;, &quot;This is a student model, not real emergency advice.&quot; in page)
+
+    if not all(results):
+        sys.exit(&quot;\nSomething does not match. Run  python run_all.py  and test again.&quot;)
+    print(&quot;\nThe website and the Python model agree.&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</pre></details>
+<details><summary>cry_wolf/charts.py</summary><pre>&quot;&quot;&quot;
+charts.py - draws the 3 charts.
+&quot;&quot;&quot;
+from pathlib import Path
+
+import matplotlib
+matplotlib.use(&quot;Agg&quot;)
+import matplotlib.pyplot as plt
+from matplotlib.ticker import MultipleLocator, PercentFormatter
+import numpy as np
+
+import settings
+from cry_wolf import experiments, model
+
+FOLDER = Path(__file__).resolve().parent.parent / &quot;charts&quot;
+BLUE, ORANGE, AQUA = &quot;#257de0&quot;, &quot;#f47230&quot;, &quot;#00b894&quot;
+INK, GREY, GRID = &quot;#191919&quot;, &quot;#666666&quot;, &quot;#e6e6e6&quot;
+LOW_THRESHOLD, HIGH_THRESHOLD = 0.02, 0.20      # the two shown in the trust chart
+
+plt.rcParams.update({
+    &quot;font.family&quot;: &quot;sans-serif&quot;, &quot;font.size&quot;: 11, &quot;text.color&quot;: INK, &quot;axes.edgecolor&quot;: &quot;#bbbbbb&quot;,
+    &quot;axes.labelcolor&quot;: GREY, &quot;xtick.color&quot;: GREY, &quot;ytick.color&quot;: GREY, &quot;axes.spines.top&quot;: False,
+    &quot;axes.spines.right&quot;: False, &quot;axes.grid&quot;: True, &quot;grid.color&quot;: GRID, &quot;axes.axisbelow&quot;: True,
+})
+
+
+def _titles(fig, title, subtitle):
+    fig.text(0.02, 0.965, title, fontsize=15, fontweight=&quot;bold&quot;, va=&quot;top&quot;)
+    fig.text(0.02, 0.895, subtitle, fontsize=10.5, color=GREY, va=&quot;top&quot;)
+
+
+def _save(fig, name):
+    FOLDER.mkdir(exist_ok=True)
+    fig.savefig(FOLDER / name, dpi=160, facecolor=&quot;white&quot;)
+    plt.close(fig)
+
+
+def cost_chart(out):
+    main = out[&quot;main&quot;]
+    d_low, d_high = min(settings.TRUST_LOST_TRY), max(settings.TRUST_LOST_TRY)
+    fig, ax = plt.subplots(figsize=(9, 5.6))
+    fig.subplots_adjust(left=0.09, right=0.74, top=0.80, bottom=0.12)
+    t = main[&quot;thresholds&quot;]
+    ax.fill_between(t, main[&quot;low&quot;], main[&quot;high&quot;], color=BLUE, alpha=0.13, lw=0)
+    lines = [(out[(&quot;d&quot;, d_high)], ORANGE, f&quot;d = {d_high}: false alarms\nhurt trust a lot&quot;, 12),
+             (main, BLUE, f&quot;d = {settings.TRUST_LOST}: our\nmain case&quot;, 0),
+             (out[(&quot;d&quot;, d_low)], AQUA, f&quot;d = {d_low}: false alarms\ndon&#x27;t hurt trust&quot;, -12)]
+    for r, colour, label, _ in lines:
+        ax.plot(t, r[&quot;mean&quot;], color=colour, lw=2)
+        ax.plot(r[&quot;best&quot;], r[&quot;best_cost&quot;], &quot;o&quot;, ms=9, color=colour, mec=&quot;white&quot;, mew=2, zorder=5)
+        ax.annotate(f&quot;{r[&#x27;best&#x27;]:.0%}&quot;, (r[&quot;best&quot;], r[&quot;best_cost&quot;]), xytext=(0, -17),
+                    textcoords=&quot;offset points&quot;, ha=&quot;center&quot;, fontweight=&quot;bold&quot;)
+    ax.legend([plt.Line2D([], [], color=c, lw=2.5) for _, c, _, _ in lines], [l for _, _, l, _ in lines],
+              loc=&quot;upper left&quot;, bbox_to_anchor=(1.01, 1.0), frameon=False, labelspacing=1.1, fontsize=10)
+    ax.text(1.03, 0.42, &quot;Dots: cheapest\nthreshold\n\nShaded: where 95%\nof histories land\n(main case)&quot;,
+            transform=ax.transAxes, fontsize=9.5, color=GREY, va=&quot;top&quot;)
+    ax.set_xlim(0, max(t)); ax.set_ylim(0)
+    ax.xaxis.set_major_formatter(PercentFormatter(1, decimals=0))
+    ax.set_xlabel(&quot;Threshold: the city warns when the flood chance is at least this&quot;)
+    ax.set_ylabel(f&quot;Total cost per person over {settings.EVENTS} events (points)&quot;)
+    ax.grid(axis=&quot;x&quot;, visible=False)
+    _titles(fig, f&quot;The cheapest threshold is about {main[&#x27;best&#x27;]:.0%}, not {main[&#x27;simple&#x27;]:.0%}, once trust can be lost&quot;,
+            f&quot;Average of {settings.SIMULATIONS:,} simulated histories. All thresholds face the same events. Costs are assumptions.&quot;)
+    _save(fig, &quot;1_total_cost.png&quot;)
+
+
+def trust_chart():
+    fig, axes = plt.subplots(1, 2, figsize=(9, 5), sharey=True)
+    fig.subplots_adjust(left=0.10, right=0.97, top=0.74, bottom=0.12, wspace=0.12)
+    ends = []
+    for ax, threshold, colour, word in ((axes[0], LOW_THRESHOLD, ORANGE, &quot;Low&quot;), (axes[1], HIGH_THRESHOLD, BLUE, &quot;High&quot;)):
+        paths = experiments.trust_paths(threshold)
+        x = np.arange(paths.shape[1])
+        ax.fill_between(x, *np.percentile(paths, [2.5, 97.5], axis=0), color=colour, alpha=0.15, lw=0,
+                        label=&quot;95% of histories&quot;)
+        ax.plot(x, paths[0], color=&quot;#a8a8a8&quot;, lw=1, label=&quot;one example history&quot;)
+        ax.plot(x, paths.mean(axis=0), color=colour, lw=2.5, label=&quot;average&quot;)
+        ends.append(paths[:, -100:].mean())
+        ax.set_title(f&quot;{word} threshold: warn at {threshold:.0%}&quot;, loc=&quot;left&quot;, fontsize=12, fontweight=&quot;bold&quot;)
+        ax.set_ylim(0, 1); ax.set_xlim(0, settings.EVENTS)
+        ax.yaxis.set_major_formatter(PercentFormatter(1, decimals=0))
+        ax.set_xlabel(&quot;Event number&quot;)
+        ax.legend(loc=&quot;lower center&quot;, ncol=3, frameon=False, fontsize=8.5, handlelength=1.5, columnspacing=1)
+        ax.grid(axis=&quot;x&quot;, visible=False)
+    axes[0].set_ylabel(&quot;Trust: share who act on a warning&quot;)
+    _titles(fig, &quot;Warning too easily keeps trust low&quot;,
+            f&quot;Trust settles near {ends[0]:.0%} when the city warns at {LOW_THRESHOLD:.0%}, and near {ends[1]:.0%} when it warns at {HIGH_THRESHOLD:.0%}. &quot;
+            f&quot;Simulated, d = {settings.TRUST_LOST}.&quot;)
+    _save(fig, &quot;2_trust_over_time.png&quot;)
+    return ends
+
+
+def matters_chart(out):
+    rows, base = out[&quot;ranking&quot;][::-1], out[&quot;fine_base&quot;]
+    fig, ax = plt.subplots(figsize=(9, 5.4))
+    fig.subplots_adjust(left=0.36, right=0.97, top=0.76, bottom=0.12)
+    ax.axvline(base, color=GREY, lw=1, ls=(0, (4, 3)))
+    ax.annotate(f&quot;main case {base:.1%}&quot;, (base, 1), xycoords=(&quot;data&quot;, &quot;axes fraction&quot;), xytext=(0, 4),
+                textcoords=&quot;offset points&quot;, ha=&quot;center&quot;, fontsize=9.5, color=GREY)
+    for y, row in enumerate(rows):
+        lo, hi = row[&quot;low&quot;][&quot;best&quot;], row[&quot;high&quot;][&quot;best&quot;]
+        if row[&quot;name&quot;] == &quot;TRUST_LOST&quot;:
+            ends = [out[(&quot;fine_d&quot;, d)][&quot;best&quot;] for d in (min(settings.TRUST_LOST_TRY), max(settings.TRUST_LOST_TRY))]
+            ax.plot(ends, [y, y], color=&quot;#cccccc&quot;, lw=2, zorder=1)
+            ax.plot(ends, [y, y], &quot;o&quot;, ms=8, mfc=&quot;white&quot;, mec=GREY, zorder=2)
+            for e, d, side in zip(ends, (min(settings.TRUST_LOST_TRY), max(settings.TRUST_LOST_TRY)), (&quot;right&quot;, &quot;left&quot;)):
+                ax.annotate(f&quot;d = {d}&quot;, (e, y), xytext=(-9 if side == &quot;right&quot; else 9, 0), textcoords=&quot;offset points&quot;,
+                            ha=side, va=&quot;center&quot;, fontsize=9.5, color=GREY)
+        ax.plot([lo, hi], [y, y], color=&quot;#9a9a9a&quot;, lw=4, zorder=3, solid_capstyle=&quot;round&quot;)
+        ax.plot(lo, y, &quot;o&quot;, ms=11, color=BLUE, mec=&quot;white&quot;, mew=2, zorder=4)
+        ax.plot(hi, y, &quot;o&quot;, ms=11, color=ORANGE, mec=&quot;white&quot;, mew=2, zorder=4)
+        if lo == hi:
+            ax.annotate(&quot;same answer both ways&quot;, (hi, y), xytext=(10, 0), textcoords=&quot;offset points&quot;,
+                        va=&quot;center&quot;, fontsize=9.5, color=GREY)
+    ax.set_yticks(range(len(rows)))
+    ax.set_yticklabels([f&quot;{experiments.LABELS[r[&#x27;name&#x27;]]}\n{r[&#x27;low_value&#x27;]:g} to {r[&#x27;high_value&#x27;]:g}&quot; for r in rows],
+                       color=INK, fontsize=10)
+    ax.set_ylim(-0.6, len(rows) - 0.2)
+    ax.set_xlim(0, max(0.2, max(max(r[&quot;low&quot;][&quot;best&quot;], r[&quot;high&quot;][&quot;best&quot;]) for r in rows) + 0.03))
+    ax.xaxis.set_major_formatter(PercentFormatter(1, decimals=0))
+    ax.xaxis.set_major_locator(MultipleLocator(0.02))
+    ax.set_xlabel(&quot;Best threshold&quot;)
+    ax.grid(axis=&quot;y&quot;, visible=False)
+    handles = [plt.Line2D([], [], marker=&quot;o&quot;, ls=&quot;&quot;, ms=9, color=c) for c in (BLUE, ORANGE)]
+    handles.append(plt.Line2D([], [], marker=&quot;o&quot;, ls=&quot;&quot;, ms=8, mfc=&quot;white&quot;, mec=GREY))
+    fig.legend(handles, [&quot;number halved&quot;, &quot;number doubled (starting trust: up to 1)&quot;, &quot;smallest and largest d we tried&quot;],
+               loc=&quot;upper left&quot;, bbox_to_anchor=(0.012, 0.865), ncol=3, frameon=False, fontsize=10, handletextpad=0.2)
+    _titles(fig, &quot;What moves the best threshold most&quot;, &quot;Each number is halved and doubled while the others stay the same. A longer bar matters more.&quot;)
+    _save(fig, &quot;3_what_matters.png&quot;)
+
+
+def draw_all(out):
+    cost_chart(out)
+    ends = trust_chart()
+    matters_chart(out)
+    return ends
+</pre></details>
+<details><summary>cry_wolf/checks.py</summary><pre>&quot;&quot;&quot;
+checks.py - tests that the code does what the maths says. If one fails, run_all.py stops.
+&quot;&quot;&quot;
+import numpy as np
+
+import settings
+from cry_wolf import model, survey
+
+# Fixed numbers for the hand check, so it still works if you change settings.py
+HAND = dict(TRUST_START=0.8, TRUST_REGAINED=0.3, TRUST_LOST=0.05, COST_ACT=5, COST_FLOOD=100)
+HAND_THRESHOLD = 0.10
+HAND_EVENTS = [(0.30, True), (0.20, False), (0.04, True)]       # (flood chance, did it flood?)
+# Worked out with pencil and paper (the steps are written in report.md):
+HAND_COSTS = [24.0, 4.3, 100.0]
+HAND_TRUST = [0.86, 0.817, 0.817]
+
+
+def run():
+    lines = []
+
+    def check(name, ok, detail):
+        lines.append(f&quot;{&#x27;PASS&#x27; if ok else &#x27;FAIL&#x27;}  {name}: {detail}&quot;)
+
+    # 1. Three events by hand
+    params = model.get_params(**HAND)
+    chances = np.array([p for p, _ in HAND_EVENTS])
+    floods = np.array([f for _, f in HAND_EVENTS])
+    rows = model.run_one_history(chances, floods, HAND_THRESHOLD, params)
+    costs, trust = [r[&quot;cost&quot;] for r in rows], [r[&quot;trust_after&quot;] for r in rows]
+    check(&quot;3 events by hand&quot;, np.allclose(costs, HAND_COSTS) and np.allclose(trust, HAND_TRUST),
+          f&quot;costs {[round(c, 3) for c in costs]}, trust {[round(t, 3) for t in trust]}, total {sum(costs):.1f}&quot;)
+
+    # 2. The fast version must agree with the simple, easy-to-read version
+    p0 = model.get_params()
+    chances, floods = model.make_events(p0, simulations=5, events=200)
+    fast = model.run_all_thresholds(chances, floods, p0, [0.0, 0.05, 0.1, 0.3])[&quot;cost&quot;]
+    slow = [[sum(r[&quot;cost&quot;] for r in model.run_one_history(chances[s], floods[s], t, p0))
+             for t in (0.0, 0.05, 0.1, 0.3)] for s in range(5)]
+    check(&quot;fast code = simple code&quot;, np.allclose(fast, slow), &quot;20 histories give the same cost both ways&quot;)
+
+    # 3. If trust never changes, the best threshold must be cost of acting / cost of flood
+    fixed = model.get_params(TRUST_LOST=0, TRUST_REGAINED=0)
+    want = fixed[&quot;COST_ACT&quot;] / fixed[&quot;COST_FLOOD&quot;]
+    chances, floods = model.make_events(fixed)
+    r = model.run_all_thresholds(chances, floods, fixed)
+    got = r[&quot;thresholds&quot;][model.best_index(r)]
+    check(&quot;fixed trust, simulation&quot;, abs(got - want) &lt;= 0.0101, f&quot;best threshold {got:.0%}, theory says {want:.1%}&quot;)
+
+    # 4. The same, without flood luck: use the expected cost of each event (chance x cost)
+    grid = np.round(np.arange(0, 0.3001, 0.001), 3)
+    p = np.sort(chances.ravel())
+    extra = fixed[&quot;TRUST_START&quot;] * (fixed[&quot;COST_ACT&quot;] - fixed[&quot;COST_FLOOD&quot;] * p)   # warning minus no warning
+    add_up = np.concatenate([np.cumsum(extra[::-1])[::-1], [0]])
+    totals = add_up[np.searchsorted(p, grid, side=&quot;left&quot;)]
+    got = grid[np.argmin(totals)]
+    check(&quot;fixed trust, no flood luck&quot;, abs(got - want) &lt;= 0.00101, f&quot;best threshold {got:.1%}, theory says {want:.1%}&quot;)
+
+    # 5. The flood chances really follow the Beta distribution
+    a = p0[&quot;FLOOD_AVERAGE&quot;] * p0[&quot;FORECAST_SPREAD&quot;]
+    b = (1 - p0[&quot;FLOOD_AVERAGE&quot;]) * p0[&quot;FORECAST_SPREAD&quot;]
+    ours = model.beta_from_luck(np.random.default_rng(5).random(400000), a, b)
+    numpys = np.random.default_rng(6).beta(a, b, 400000)
+    cuts = [0.01, 0.05, 0.1, 0.3]
+    worst = max(abs((ours &gt;= c).mean() - (numpys &gt;= c).mean()) for c in cuts)
+    check(&quot;flood chances are Beta&quot;, abs(ours.mean() - a / (a + b)) &lt; 0.001 and worst &lt; 0.005,
+          f&quot;average {ours.mean():.3f} (theory {a / (a + b):.3f}); biggest gap to numpy&#x27;s own Beta {worst:.4f}&quot;)
+
+    # 6. Can the survey maths find a d that we hid? (Computer-made TEST answers. Never saved to survey.csv.)
+    rng = np.random.default_rng(7)
+    test = (rng.random((4000, 4)) &lt; 0.8 * (1 - 0.15) ** survey.FALSE_ALARMS).astype(int)
+    found = survey.fit(test)[1]
+    check(&quot;survey maths finds a hidden d&quot;, abs(found - 0.15) &lt; 0.02, f&quot;hid 0.15, found {found:.3f} (made-up test data)&quot;)
+    return lines, all(line.startswith(&quot;PASS&quot;) for line in lines)
+</pre></details>
+<details><summary>cry_wolf/experiments.py</summary><pre>&quot;&quot;&quot;
+experiments.py - runs the model many times and collects the answers.
+&quot;&quot;&quot;
+import csv
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+import settings
+from cry_wolf import model
+
+RESULTS = Path(__file__).resolve().parent.parent / &quot;results&quot;
+
+LABELS = {
+    &quot;TRUST_LOST&quot;: &quot;Trust lost per false alarm (d)&quot;,
+    &quot;TRUST_REGAINED&quot;: &quot;Trust regained per correct warning&quot;,
+    &quot;TRUST_START&quot;: &quot;Starting trust&quot;,
+    &quot;COST_ACT&quot;: &quot;Cost of acting&quot;,
+    &quot;COST_FLOOD&quot;: &quot;Cost of being unprotected&quot;,
+    &quot;FLOOD_AVERAGE&quot;: &quot;How common floods are&quot;,
+    &quot;FORECAST_SPREAD&quot;: &quot;How UNsure the forecast is&quot;,
+}
+FINE = [i / 200 for i in range(0, 61)]     # 0%, 0.5%, 1% ... 30%, used to find the best threshold
+
+
+def summarise(changes, thresholds=None, simulations=None, events=None):
+    &quot;&quot;&quot;Run the model once for a set of changed numbers. Returns simple averages and ranges.&quot;&quot;&quot;
+    params = model.get_params(**changes)
+    chances, floods = model.make_events(params, simulations, events)
+    r = model.run_all_thresholds(chances, floods, params, thresholds)
+    cost, i, n = r[&quot;cost&quot;], model.best_index(r), len(r[&quot;cost&quot;])
+    mean = cost.mean(axis=0)
+
+    # How sure are we which threshold is best? Pick histories at random (with repeats),
+    # find the best threshold again, and do that 400 times.
+    rng = np.random.default_rng(1)
+    again = [r[&quot;thresholds&quot;][np.argmin(cost[rng.integers(0, n, n)].mean(axis=0))] for _ in range(400)]
+    close = r[&quot;thresholds&quot;][mean &lt;= mean[i] * 1.01]
+    simple = params[&quot;COST_ACT&quot;] / params[&quot;COST_FLOOD&quot;]
+    return {
+        &quot;changes&quot;: changes, &quot;params&quot;: params, &quot;thresholds&quot;: r[&quot;thresholds&quot;],
+        &quot;mean&quot;: mean,
+        &quot;low&quot;: np.percentile(cost, 2.5, axis=0), &quot;high&quot;: np.percentile(cost, 97.5, axis=0),
+        &quot;unprotected&quot;: model.share_unprotected(r),
+        &quot;trust&quot;: r[&quot;average_trust&quot;].mean(axis=0),
+        &quot;warnings&quot;: r[&quot;warnings&quot;].mean(axis=0), &quot;false_alarms&quot;: r[&quot;false_alarms&quot;].mean(axis=0),
+        &quot;never&quot;: params[&quot;COST_FLOOD&quot;] * r[&quot;floods&quot;].mean(),
+        &quot;i&quot;: i, &quot;best&quot;: r[&quot;thresholds&quot;][i], &quot;best_cost&quot;: mean[i],
+        &quot;best_low&quot;: np.percentile(again, 2.5), &quot;best_high&quot;: np.percentile(again, 97.5),
+        &quot;close_low&quot;: close.min(), &quot;close_high&quot;: close.max(),
+        &quot;simple&quot;: simple,
+    }
+
+
+def compare_two(changes, first, second, simulations=None, events=None):
+    &quot;&quot;&quot;Average of (cost with first threshold - cost with second), on the same events.&quot;&quot;&quot;
+    params = model.get_params(**changes)
+    chances, floods = model.make_events(params, simulations, events)
+    cost = model.run_all_thresholds(chances, floods, params, [first, second])[&quot;cost&quot;]
+    gap = cost[:, 0] - cost[:, 1]
+    return {&quot;mean&quot;: gap.mean(), &quot;error&quot;: 1.96 * gap.std(ddof=1) / len(gap) ** 0.5,
+            &quot;percent&quot;: 100 * gap.mean() / cost[:, 0].mean(), &quot;wins&quot;: (gap &gt; 0).mean()}
+
+
+def _job(job):
+    function, args, kwargs = job
+    return globals()[function](*args, **kwargs)
+
+
+def run_everything(survey_d=None):
+    &quot;&quot;&quot;All the experiments, shared over a few processor cores to save time.&quot;&quot;&quot;
+    jobs, names = [], []
+
+    def add(name, function, *args, **kwargs):
+        names.append(name)
+        jobs.append((function, args, kwargs))
+
+    add(&quot;main&quot;, &quot;summarise&quot;, {})
+    add(&quot;fixed_trust&quot;, &quot;summarise&quot;, {&quot;TRUST_LOST&quot;: 0, &quot;TRUST_REGAINED&quot;: 0})
+    for d in settings.TRUST_LOST_TRY:
+        add((&quot;d&quot;, d), &quot;summarise&quot;, {&quot;TRUST_LOST&quot;: d})
+    many = settings.WHAT_IF_SIMULATIONS
+    add((&quot;fine&quot;, &quot;main&quot;), &quot;summarise&quot;, {}, FINE, many)
+    for name, pair in settings.WHAT_IF.items():
+        for value in pair:
+            add((&quot;fine&quot;, name, value), &quot;summarise&quot;, {name: value}, FINE, many)
+    for d in (min(settings.TRUST_LOST_TRY), max(settings.TRUST_LOST_TRY)):
+        add((&quot;fine_d&quot;, d), &quot;summarise&quot;, {&quot;TRUST_LOST&quot;: d}, FINE, many)
+    for events, sims in ((20, 40000), (100, 20000)):
+        add((&quot;events&quot;, events), &quot;summarise&quot;, {}, FINE, sims, events)
+    if survey_d is not None:
+        add(&quot;survey&quot;, &quot;summarise&quot;, {&quot;TRUST_LOST&quot;: survey_d}, FINE, many)
+
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        out = dict(zip(names, pool.map(_job, jobs)))
+
+        # Is our advice better or worse than the simple rule when false alarms hardly matter?
+        best, simple = out[&quot;main&quot;][&quot;best&quot;], out[&quot;main&quot;][&quot;simple&quot;]
+        small_d = [0, 0.005, 0.01, 0.015, 0.02, 0.03, 0.05, 0.1, 0.2]
+        gaps = pool.map(_job, [(&quot;compare_two&quot;, ({&quot;TRUST_LOST&quot;: d}, simple, best), {}) for d in small_d])
+        out[&quot;advice&quot;] = dict(zip(small_d, gaps))
+    out[&quot;gap&quot;] = compare_two({}, simple, best)
+
+    base = out[(&quot;fine&quot;, &quot;main&quot;)][&quot;best&quot;]
+    out[&quot;ranking&quot;] = sorted(
+        [{&quot;name&quot;: name, &quot;low_value&quot;: lo, &quot;high_value&quot;: hi,
+          &quot;low&quot;: out[(&quot;fine&quot;, name, lo)], &quot;high&quot;: out[(&quot;fine&quot;, name, hi)],
+          &quot;swing&quot;: abs(out[(&quot;fine&quot;, name, hi)][&quot;best&quot;] - out[(&quot;fine&quot;, name, lo)][&quot;best&quot;])}
+         for name, (lo, hi) in settings.WHAT_IF.items()],
+        key=lambda row: -row[&quot;swing&quot;])
+    out[&quot;fine_base&quot;] = base
+    return out
+
+
+def trust_paths(threshold, params=None):
+    &quot;&quot;&quot;Trust after every event, for every history, at one threshold.&quot;&quot;&quot;
+    params = params or model.get_params()
+    chances, floods = model.make_events(params)
+    trust = np.full(len(chances), params[&quot;TRUST_START&quot;])
+    path = [trust]
+    for e in range(chances.shape[1]):
+        warned, flood = chances[:, e] &gt;= threshold, floods[:, e]
+        changed = np.where(flood, model.next_trust(trust, True, params), model.next_trust(trust, False, params))
+        trust = np.where(warned, changed, trust)
+        path.append(trust)
+    return np.array(path).T        # one row per history
+
+
+def save_tables(out):
+    RESULTS.mkdir(exist_ok=True)
+    with open(RESULTS / &quot;thresholds.csv&quot;, &quot;w&quot;, newline=&quot;&quot;) as f:
+        w = csv.writer(f)
+        w.writerow([&quot;trust_lost_d&quot;, &quot;threshold&quot;, &quot;average_cost&quot;, &quot;cost_low_95&quot;, &quot;cost_high_95&quot;,
+                    &quot;share_unprotected&quot;, &quot;average_trust&quot;, &quot;warnings&quot;, &quot;false_alarms&quot;])
+        for d in settings.TRUST_LOST_TRY:
+            r = out[(&quot;d&quot;, d)]
+            for k, t in enumerate(r[&quot;thresholds&quot;]):
+                w.writerow([d, t] + [round(float(r[c][k]), 4) for c in
+                           (&quot;mean&quot;, &quot;low&quot;, &quot;high&quot;, &quot;unprotected&quot;, &quot;trust&quot;, &quot;warnings&quot;, &quot;false_alarms&quot;)])
+    with open(RESULTS / &quot;what_matters.csv&quot;, &quot;w&quot;, newline=&quot;&quot;) as f:
+        w = csv.writer(f)
+        w.writerow([&quot;number&quot;, &quot;low_value&quot;, &quot;high_value&quot;, &quot;best_threshold_at_low&quot;, &quot;best_threshold_at_high&quot;,
+                    &quot;swing&quot;, &quot;cost_at_low&quot;, &quot;cost_at_high&quot;])
+        for row in out[&quot;ranking&quot;]:
+            w.writerow([row[&quot;name&quot;], row[&quot;low_value&quot;], row[&quot;high_value&quot;], row[&quot;low&quot;][&quot;best&quot;], row[&quot;high&quot;][&quot;best&quot;],
+                        round(row[&quot;swing&quot;], 4), round(row[&quot;low&quot;][&quot;best_cost&quot;], 1), round(row[&quot;high&quot;][&quot;best_cost&quot;], 1)])
+</pre></details>
+<details><summary>cry_wolf/report.py</summary><pre>&quot;&quot;&quot;
+report.py - fills the numbers into report.md and explain-to-me.md.
+
+The words live in templates/. A mark like {{best}} is replaced by a number from the
+newest run, so the documents can&#x27;t show old numbers.
+&quot;&quot;&quot;
+import re
+from pathlib import Path
+
+import settings
+from cry_wolf import charts, experiments, survey
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# The sentences in templates/ were written for these settings.
+WRITTEN_FOR = dict(FLOOD_AVERAGE=0.10, FORECAST_SPREAD=5.0, TRUST_START=0.8, TRUST_REGAINED=0.3,
+                   TRUST_LOST=0.05, COST_ACT=5, COST_FLOOD=100, EVENTS=400)
+
+
+def pct(x, digits=0):
+    return f&quot;{100 * x:.{digits}f}%&quot;
+
+
+def pct1(x):
+    &quot;&quot;&quot;9.5% stays 9.5%, 10.0% becomes 10%&quot;&quot;&quot;
+    return f&quot;{100 * x:.1f}&quot;.replace(&quot;.0&quot;, &quot;&quot;) + &quot;%&quot;
+
+
+def survey_text(answers, estimate, out):
+    n = len(answers)
+    if estimate is None and n &gt;= settings.SURVEY_MIN_PEOPLE:
+        return (f&quot;We asked **{n} people**, a small survey. Nobody said they would act even after 0 false alarms, &quot;
+                &quot;so we can&#x27;t measure trust being lost and give no estimate of d.&quot;)
+    if estimate is None:
+        return (f&quot;`survey.csv` has answers from **{n} people** so far. We need at least &quot;
+                f&quot;{settings.SURVEY_MIN_PEOPLE} before we estimate d, so **no survey result is reported yet** &quot;
+                f&quot;and d = {settings.TRUST_LOST} is still only an assumption. When answers are typed in and &quot;
+                &quot;`python run_all.py` is run again, the estimate appears here. Even then the survey will be small.&quot;)
+    r, yes = out[&quot;survey&quot;], estimate[&quot;yes&quot;]
+    table = &quot;\n&quot;.join(f&quot;| {k} | {y} of {n} | {pct(y / n)} | {pct(estimate[&#x27;t0&#x27;] * (1 - estimate[&#x27;d&#x27;]) ** k)} |&quot;
+                      for k, y in zip(survey.FALSE_ALARMS, yes))
+    return f&quot;&quot;&quot;We asked **{n} people** (anonymous): &quot;After 0, 1, 3 and 5 false alarms, would you still act on a flood warning?&quot;
+
+| False alarms | Said yes | Share | Our fitted curve |
+|---|---|---|---|
+{table}
+
+If each false alarm removes a share d of trust, then after k false alarms the share still acting is T0 x (1 - d)^k. The values that fit best are T0 = {estimate[&#x27;t0&#x27;]:.2f} and **d = {estimate[&#x27;d&#x27;]:.3f}** (rough 95% range {estimate[&#x27;low&#x27;]:.3f} to {estimate[&#x27;high&#x27;]:.3f}). With that d the model&#x27;s best threshold is **{pct1(r[&#x27;best&#x27;])}**.
+
+**This is a small survey.** The people were not picked at random, and they said what they *would* do, which may differ from what they really do. We use it as a hint, not as proof.&quot;&quot;&quot;
+
+
+def values(out, ends, answers, estimate):
+    m, fine = out[&quot;main&quot;], out[(&quot;fine&quot;, &quot;main&quot;)]
+    i, s = m[&quot;i&quot;], int(abs(m[&quot;thresholds&quot;] - m[&quot;simple&quot;]).argmin())
+    d0, d_max = out[(&quot;fine_d&quot;, min(settings.TRUST_LOST_TRY))], out[(&quot;fine_d&quot;, max(settings.TRUST_LOST_TRY))]
+    rank = out[&quot;ranking&quot;]
+    swing = {r[&quot;name&quot;]: r[&quot;swing&quot;] for r in rank}
+
+    d_table = &quot;\n&quot;.join(
+        f&quot;| {d} | {pct(r[&#x27;best&#x27;])} | {pct(r[&#x27;close_low&#x27;])} to {pct(r[&#x27;close_high&#x27;])} | {r[&#x27;best_cost&#x27;]:,.0f} | &quot;
+        f&quot;{r[&#x27;low&#x27;][r[&#x27;i&#x27;]]:,.0f} to {r[&#x27;high&#x27;][r[&#x27;i&#x27;]]:,.0f} | {pct(r[&#x27;unprotected&#x27;][r[&#x27;i&#x27;]])} |&quot;
+        for d in settings.TRUST_LOST_TRY for r in [out[(&quot;d&quot;, d)]])
+    pick = sorted({2, s, i, 20, 30})
+    t_table = &quot;\n&quot;.join(
+        f&quot;| {pct(m[&#x27;thresholds&#x27;][k])}{&#x27; (simple rule)&#x27; if k == s else &#x27; (cheapest)&#x27; if k == i else &#x27;&#x27;} | {m[&#x27;mean&#x27;][k]:,.0f} | &quot;
+        f&quot;{m[&#x27;low&#x27;][k]:,.0f} to {m[&#x27;high&#x27;][k]:,.0f} | {pct(m[&#x27;unprotected&#x27;][k])} | {pct(m[&#x27;trust&#x27;][k])} | {m[&#x27;false_alarms&#x27;][k]:.0f} |&quot;
+        for k in pick)
+    m_table = &quot;\n&quot;.join(
+        f&quot;| {experiments.LABELS[r[&#x27;name&#x27;]]} | {r[&#x27;low_value&#x27;]:g} / {r[&#x27;high_value&#x27;]:g} | {pct1(r[&#x27;low&#x27;][&#x27;best&#x27;])} | &quot;
+        f&quot;{pct1(r[&#x27;high&#x27;][&#x27;best&#x27;])} | {100 * r[&#x27;swing&#x27;]:.1f} points |&quot; for r in rank)
+    a_table = &quot;\n&quot;.join(
+        f&quot;| {d} | {abs(g[&#x27;percent&#x27;]):.0f}% {&#x27;cheaper&#x27; if g[&#x27;mean&#x27;] &gt; 0 else &#x27;dearer&#x27;} ({abs(g[&#x27;mean&#x27;]):.0f} ± {g[&#x27;error&#x27;]:.0f} points) | &quot;
+        f&quot;{&#x27;about the same&#x27; if abs(g[&#x27;mean&#x27;]) &lt;= g[&#x27;error&#x27;] else &#x27;yes&#x27; if g[&#x27;mean&#x27;] &gt; 0 else &#x27;**no**&#x27;} |&quot;
+        for d, g in out[&quot;advice&quot;].items() if d in (0, 0.01, 0.02, 0.03, 0.05))
+    stops = [d for d, g in out[&quot;advice&quot;].items() if g[&quot;mean&quot;] &lt; -g[&quot;error&quot;]]
+
+    changed = [k for k, v in WRITTEN_FOR.items() if getattr(settings, k) != v]
+    notice = (&quot;&quot; if not changed else
+              f&quot;&gt; **Careful:** {&#x27;, &#x27;.join(changed)} changed in settings.py. The numbers and tables below are new, &quot;
+              &quot;but the sentences were written for the original settings. Read them again and fix what no longer fits.\n\n&quot;)
+    return {
+        &quot;notice&quot;: notice, &quot;sims&quot;: f&quot;{settings.SIMULATIONS:,}&quot;, &quot;events&quot;: settings.EVENTS, &quot;n_thresholds&quot;: len(m[&quot;thresholds&quot;]),
+        &quot;best&quot;: pct(m[&quot;best&quot;]), &quot;best_fine&quot;: pct1(fine[&quot;best&quot;]), &quot;simple&quot;: pct(m[&quot;simple&quot;]),
+        &quot;best_low&quot;: pct1(fine[&quot;best_low&quot;]), &quot;best_high&quot;: pct1(fine[&quot;best_high&quot;]),
+        &quot;close_low&quot;: pct(m[&quot;close_low&quot;]), &quot;close_high&quot;: pct(m[&quot;close_high&quot;]),
+        &quot;cost&quot;: f&quot;{m[&#x27;best_cost&#x27;]:,.0f}&quot;, &quot;cost_low&quot;: f&quot;{m[&#x27;low&#x27;][i]:,.0f}&quot;, &quot;cost_high&quot;: f&quot;{m[&#x27;high&#x27;][i]:,.0f}&quot;,
+        &quot;cost_simple&quot;: f&quot;{m[&#x27;mean&#x27;][s]:,.0f}&quot;, &quot;never&quot;: f&quot;{m[&#x27;never&#x27;]:,.0f}&quot;,
+        &quot;saving&quot;: f&quot;{out[&#x27;gap&#x27;][&#x27;mean&#x27;]:.0f}&quot;, &quot;saving_error&quot;: f&quot;{out[&#x27;gap&#x27;][&#x27;error&#x27;]:.0f}&quot;,
+        &quot;saving_pct&quot;: f&quot;{out[&#x27;gap&#x27;][&#x27;percent&#x27;]:.0f}%&quot;, &quot;wins&quot;: pct(out[&quot;gap&quot;][&quot;wins&quot;]),
+        &quot;unprot&quot;: pct(m[&quot;unprotected&quot;][i]), &quot;unprot_simple&quot;: pct(m[&quot;unprotected&quot;][s]),
+        &quot;trust&quot;: pct(m[&quot;trust&quot;][i]), &quot;trust_simple&quot;: pct(m[&quot;trust&quot;][s]),
+        &quot;warn&quot;: f&quot;{m[&#x27;warnings&#x27;][i]:.0f}&quot;, &quot;warn_simple&quot;: f&quot;{m[&#x27;warnings&#x27;][s]:.0f}&quot;,
+        &quot;fa&quot;: f&quot;{m[&#x27;false_alarms&#x27;][i]:.0f}&quot;, &quot;fa_simple&quot;: f&quot;{m[&#x27;false_alarms&#x27;][s]:.0f}&quot;,
+        &quot;fa_share&quot;: pct(m[&quot;false_alarms&quot;][i] / m[&quot;warnings&quot;][i]),
+        &quot;d&quot;: settings.TRUST_LOST, &quot;d0_best&quot;: pct1(d0[&quot;best&quot;]), &quot;dmax&quot;: max(settings.TRUST_LOST_TRY),
+        &quot;dmax_best&quot;: pct1(d_max[&quot;best&quot;]), &quot;d_swing&quot;: f&quot;{100 * (d_max[&#x27;best&#x27;] - d0[&#x27;best&#x27;]):.1f}&quot;,
+        &quot;what_sims&quot;: f&quot;{settings.WHAT_IF_SIMULATIONS:,}&quot;,
+        &quot;d0_cost&quot;: f&quot;{out[(&#x27;d&#x27;, min(settings.TRUST_LOST_TRY))][&#x27;best_cost&#x27;]:,.0f}&quot;,
+        &quot;dmax_cost&quot;: f&quot;{out[(&#x27;d&#x27;, max(settings.TRUST_LOST_TRY))][&#x27;best_cost&#x27;]:,.0f}&quot;,
+        &quot;stops_d&quot;: max(stops) if stops else &quot;none&quot;, &quot;fixed_best&quot;: pct(out[&quot;fixed_trust&quot;][&quot;best&quot;]),
+        &quot;loss_d0&quot;: f&quot;{-out[&#x27;advice&#x27;][0][&#x27;percent&#x27;]:.0f}%&quot;,
+        &quot;swing_act&quot;: f&quot;{100 * swing[&#x27;COST_ACT&#x27;]:.1f}&quot;, &quot;swing_flood&quot;: f&quot;{100 * swing[&#x27;COST_FLOOD&#x27;]:.1f}&quot;,
+        &quot;swing_d&quot;: f&quot;{100 * swing[&#x27;TRUST_LOST&#x27;]:.1f}&quot;, &quot;swing_r&quot;: f&quot;{100 * swing[&#x27;TRUST_REGAINED&#x27;]:.1f}&quot;,
+        &quot;swing_start&quot;: f&quot;{100 * swing[&#x27;TRUST_START&#x27;]:.1f}&quot;,
+        &quot;ev20&quot;: pct1(out[(&quot;events&quot;, 20)][&quot;best&quot;]), &quot;ev100&quot;: pct1(out[(&quot;events&quot;, 100)][&quot;best&quot;]),
+        &quot;end_low&quot;: pct(ends[0]), &quot;end_high&quot;: pct(ends[1]),
+        &quot;t_low&quot;: pct(charts.LOW_THRESHOLD), &quot;t_high&quot;: pct(charts.HIGH_THRESHOLD),
+        &quot;d_table&quot;: d_table, &quot;t_table&quot;: t_table, &quot;m_table&quot;: m_table, &quot;a_table&quot;: a_table,
+        &quot;survey&quot;: survey_text(answers, estimate, out),
+    }
+
+
+def write(vals):
+    for name in (&quot;report.md&quot;, &quot;explain-to-me.md&quot;):
+        text = (ROOT / &quot;templates&quot; / name).read_text(encoding=&quot;utf-8&quot;)
+        text = re.sub(r&quot;\{\{(\w+)\}\}&quot;, lambda hit: str(vals[hit.group(1)]), text)
+        (ROOT / name).write_text(text, encoding=&quot;utf-8&quot;)
+</pre></details>
+<details><summary>cry_wolf/survey.py</summary><pre>&quot;&quot;&quot;
+survey.py - estimates d (trust lost per false alarm) from survey.csv.
+
+The idea: if d is the share of trust lost per false alarm, then after k false alarms
+the share of people who still act should be   T0 x (1 - d)^k
+We try many values of T0 and d and keep the pair that fits the yes/no answers best.
+&quot;&quot;&quot;
+import csv
+from pathlib import Path
+
+import numpy as np
+
+import settings
+
+FILE = Path(__file__).resolve().parent.parent / &quot;survey.csv&quot;
+COLUMNS = {&quot;after_0&quot;: 0, &quot;after_1&quot;: 1, &quot;after_3&quot;: 3, &quot;after_5&quot;: 5}
+FALSE_ALARMS = np.array(list(COLUMNS.values()))
+D_GRID = np.arange(0, 0.9001, 0.005)
+T0_GRID = np.arange(0.01, 1.0, 0.01)
+
+
+def read(file=FILE):
+    &quot;&quot;&quot;Returns a table of 1 (yes) and 0 (no): one row per person.&quot;&quot;&quot;
+    answers = []
+    with open(file, newline=&quot;&quot;, encoding=&quot;utf-8-sig&quot;) as f:
+        for line, row in enumerate(csv.DictReader(f), start=2):
+            values = [(row.get(c) or &quot;&quot;).strip().lower() for c in COLUMNS]
+            if not any(values):
+                continue                      # empty line
+            if any(v not in (&quot;yes&quot;, &quot;no&quot;) for v in values):
+                raise ValueError(f&quot;survey.csv line {line}: every answer must be yes or no, but I found {values}&quot;)
+            answers.append([1 if v == &quot;yes&quot; else 0 for v in values])
+    return np.array(answers, dtype=int).reshape(-1, len(COLUMNS))
+
+
+def fit(answers):
+    &quot;&quot;&quot;The T0 and d that make these answers most likely.&quot;&quot;&quot;
+    yes, n = answers.sum(axis=0), len(answers)
+    chance = T0_GRID[:, None, None] * (1 - D_GRID[None, :, None]) ** FALSE_ALARMS
+    score = (yes * np.log(chance) + (n - yes) * np.log(1 - chance)).sum(axis=2)
+    i, j = np.unravel_index(np.argmax(score), score.shape)
+    return float(T0_GRID[i]), float(D_GRID[j])
+
+
+def estimate(answers):
+    &quot;&quot;&quot;None if there is not enough to go on. Otherwise d with a rough 95% range.&quot;&quot;&quot;
+    n = len(answers)
+    if n &lt; settings.SURVEY_MIN_PEOPLE or answers[:, 0].sum() == 0:
+        return None      # too few people, or nobody trusted warnings to begin with
+    t0, d = fit(answers)
+    rng = np.random.default_rng(settings.RANDOM_SEED)
+    # Re-pick PEOPLE (not single answers), because one person&#x27;s four answers belong together.
+    again = [fit(answers[rng.integers(0, n, n)])[1] for _ in range(300)]
+    return {&quot;people&quot;: n, &quot;t0&quot;: t0, &quot;d&quot;: d, &quot;yes&quot;: answers.sum(axis=0).tolist(),
+            &quot;low&quot;: float(np.percentile(again, 2.5)), &quot;high&quot;: float(np.percentile(again, 97.5))}
+</pre></details>
+<details><summary>cry_wolf/website.py</summary><pre>&quot;&quot;&quot;
+website.py - keeps the site folder up to date with the model.
+
+It writes: site/data.js, site/charts/, site/report.html and site/code.html.
+The other site files (index.html, style.css, model.js, app.js) are written by hand.
+&quot;&quot;&quot;
+import base64
+import html
+import json
+import re
+import shutil
+from pathlib import Path
+
+import numpy as np
+
+import settings
+from cry_wolf import model
+
+ROOT = Path(__file__).resolve().parent.parent
+SITE = ROOT / &quot;site&quot;
+
+
+def pack_events(chances, floods):
+    &quot;&quot;&quot;One small number per event: 2 x (how many thresholds would warn) + (1 if it floods).&quot;&quot;&quot;
+    if len(settings.THRESHOLDS) &gt; 127:
+        raise ValueError(&quot;The website can hold at most 127 thresholds.&quot;)
+    would_warn = np.searchsorted(np.array(settings.THRESHOLDS, float), chances, side=&quot;right&quot;)
+    return base64.b64encode((2 * would_warn + floods).astype(np.uint8).tobytes()).decode()
+
+
+def write_data(best):
+    params = model.get_params()
+    data = {
+        &quot;settings&quot;: {**params, &quot;EVENTS&quot;: settings.EVENTS},
+        &quot;thresholds&quot;: settings.THRESHOLDS,
+        &quot;best&quot;: float(best),
+        &quot;simple&quot;: params[&quot;COST_ACT&quot;] / params[&quot;COST_FLOOD&quot;],
+        &quot;events&quot;: pack_events(*model.make_events(params)),
+    }
+    (SITE / &quot;data.js&quot;).write_text(
+        &quot;// Made by run_all.py. Don&#x27;t edit: change settings.py and run it again.\n&quot;
+        f&quot;var CRY_WOLF_DATA = {json.dumps(data)};\n&quot;
+        &#x27;if (typeof module !== &quot;undefined&quot;) module.exports = CRY_WOLF_DATA;\n&#x27;, encoding=&quot;utf-8&quot;)
+
+
+def _inline(text):
+    &quot;&quot;&quot;Bold, italics, code, pictures and links inside one line of the report.&quot;&quot;&quot;
+    codes = []
+
+    def keep(match):
+        codes.append(html.escape(match[1]))
+        return f&quot;\0{len(codes) - 1}\0&quot;
+
+    text = html.escape(re.sub(r&quot;`([^`]*)`&quot;, keep, text), quote=False)
+    text = re.sub(r&quot;!\[(.*?)\]\((.*?)\)&quot;, r&#x27;&lt;img src=&quot;\2&quot; alt=&quot;\1&quot;&gt;&#x27;, text)
+    text = re.sub(r&quot;\*\*(.+?)\*\*&quot;, r&quot;&lt;strong&gt;\1&lt;/strong&gt;&quot;, text)
+    text = re.sub(r&quot;\*(.+?)\*&quot;, r&quot;&lt;em&gt;\1&lt;/em&gt;&quot;, text)
+    text = re.sub(r&quot;(?&lt;![\&quot;=])(https://\S+)&quot;, r&#x27;&lt;a href=&quot;\1&quot;&gt;\1&lt;/a&gt;&#x27;, text)
+    return re.sub(&quot;\0(\\d+)\0&quot;, lambda m: f&quot;&lt;code&gt;{codes[int(m[1])]}&lt;/code&gt;&quot;, text)
+
+
+def markdown_to_html(text):
+    &quot;&quot;&quot;Only the kinds of Markdown that report.md uses.&quot;&quot;&quot;
+    lines, out, i = text.split(&quot;\n&quot;), [], 0
+    item = re.compile(r&quot;^(- |\d+\. )&quot;)
+    while i &lt; len(lines):
+        line = lines[i]
+        if line.startswith(&quot;|&quot;):
+            rows = []
+            while i &lt; len(lines) and lines[i].startswith(&quot;|&quot;):
+                rows.append([_inline(c.strip()) for c in lines[i].strip().strip(&quot;|&quot;).split(&quot;|&quot;)])
+                i += 1
+            head = &quot;&quot;.join(f&#x27;&lt;th scope=&quot;col&quot;&gt;{c}&lt;/th&gt;&#x27; for c in rows[0])
+            body = &quot;&quot;.join(&quot;&lt;tr&gt;&quot; + &quot;&quot;.join(f&quot;&lt;td&gt;{c}&lt;/td&gt;&quot; for c in r) + &quot;&lt;/tr&gt;&quot; for r in rows[2:])
+            out.append(f&#x27;&lt;div class=&quot;table&quot;&gt;&lt;table&gt;&lt;thead&gt;&lt;tr&gt;{head}&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;{body}&lt;/tbody&gt;&lt;/table&gt;&lt;/div&gt;&#x27;)
+            continue
+        if item.match(line):
+            tag, items = (&quot;ul&quot; if line.startswith(&quot;-&quot;) else &quot;ol&quot;), []
+            while i &lt; len(lines) and item.match(lines[i]):
+                items.append(f&quot;&lt;li&gt;{_inline(item.sub(&#x27;&#x27;, lines[i]))}&lt;/li&gt;&quot;)
+                i += 1
+            out.append(f&quot;&lt;{tag}&gt;{&#x27;&#x27;.join(items)}&lt;/{tag}&gt;&quot;)
+            continue
+        if line.startswith(&quot;#&quot;):
+            level = len(line) - len(line.lstrip(&quot;#&quot;))
+            out.append(f&quot;&lt;h{level}&gt;{_inline(line[level:].strip())}&lt;/h{level}&gt;&quot;)
+        elif line.startswith(&quot;&gt; &quot;):
+            out.append(f&quot;&lt;blockquote&gt;{_inline(line[2:])}&lt;/blockquote&gt;&quot;)
+        elif line.strip():
+            out.append(f&quot;&lt;p&gt;{_inline(line)}&lt;/p&gt;&quot;)
+        i += 1
+    return &quot;\n&quot;.join(out)
+
+
+def _page(title, kind, body):
+    return f&quot;&quot;&quot;&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;en&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;{title}&lt;/title&gt;
+&lt;link rel=&quot;icon&quot; href=&quot;data:,&quot;&gt;
+&lt;link rel=&quot;stylesheet&quot; href=&quot;style.css&quot;&gt;
+&lt;/head&gt;
+&lt;body&gt;
+&lt;main class=&quot;report {kind}&quot;&gt;
+&lt;p class=&quot;no-print&quot;&gt;&lt;a href=&quot;index.html&quot;&gt;Back to the website&lt;/a&gt;&lt;/p&gt;
+{body}
+&lt;/main&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+&quot;&quot;&quot;
+
+
+def write_report_page():
+    body = markdown_to_html((ROOT / &quot;report.md&quot;).read_text(encoding=&quot;utf-8&quot;))
+    (SITE / &quot;report.html&quot;).write_text(_page(&quot;Cry Wolf: the full report&quot;, &quot;&quot;, body), encoding=&quot;utf-8&quot;)
+
+
+def write_code_page():
+    &quot;&quot;&quot;Every code file on one page. Survey answers are never shown.&quot;&quot;&quot;
+    names = [&quot;settings.py&quot;, &quot;cry_wolf/model.py&quot;, &quot;run_all.py&quot;, &quot;test_site.py&quot;]
+    names += [f&quot;cry_wolf/{f.name}&quot; for f in sorted((ROOT / &quot;cry_wolf&quot;).glob(&quot;*.py&quot;))
+              if f.name not in (&quot;model.py&quot;, &quot;__init__.py&quot;)]
+    names += [&quot;site/model.js&quot;, &quot;site/app.js&quot;]
+    parts = [&quot;&lt;h1&gt;The code&lt;/h1&gt;&quot;,
+             &quot;&lt;p&gt;Start with &lt;code&gt;settings.py&lt;/code&gt; (every assumption) and &lt;code&gt;cry_wolf/model.py&lt;/code&gt; &quot;
+             &quot;(the maths). Tap a file to open it. AI wrote the code.&lt;/p&gt;&quot;]
+    for i, name in enumerate(names):
+        text = html.escape((ROOT / name).read_text(encoding=&quot;utf-8&quot;))
+        parts.append(f&quot;&lt;details{&#x27; open&#x27; if i == 0 else &#x27;&#x27;}&gt;&lt;summary&gt;{name}&lt;/summary&gt;&lt;pre&gt;{text}&lt;/pre&gt;&lt;/details&gt;&quot;)
+    (SITE / &quot;code.html&quot;).write_text(_page(&quot;Cry Wolf: the code&quot;, &quot;code&quot;, &quot;\n&quot;.join(parts)), encoding=&quot;utf-8&quot;)
+
+
+def build(best):
+    write_data(best)
+    (SITE / &quot;charts&quot;).mkdir(exist_ok=True)
+    for picture in sorted((ROOT / &quot;charts&quot;).glob(&quot;*.png&quot;)):
+        shutil.copyfile(picture, SITE / &quot;charts&quot; / picture.name)
+    write_report_page()
+    write_code_page()
+</pre></details>
+<details><summary>site/model.js</summary><pre>/*
+  model.js - the same rules as cry_wolf/model.py, written in JavaScript.
+  test_site.py checks that both give the same answers.
+  data.js holds the numbers from settings.py and the same random events that Python uses.
+*/
+
+// Trust after a warning was sent.
+function nextTrust(trust, flood, trustLost, settings) {
+  if (flood) return trust + settings.TRUST_REGAINED * (1 - trust);   // correct warning
+  return trust - trustLost * trust;                                  // false alarm
+}
+
+// Each event is one small number: 2 x (how many thresholds would warn) + (1 if it floods).
+function unpackEvents(text) {
+  const letters = atob(text);
+  const events = new Uint8Array(letters.length);
+  for (let i = 0; i &lt; letters.length; i++) events[i] = letters.charCodeAt(i);
+  return events;
+}
+
+// Run every history for one threshold. thresholdNumber is its place in the list (0, 1, 2 ...).
+function runModel(events, thresholdNumber, trustLost, settings) {
+  const histories = events.length / settings.EVENTS;
+  let cost = 0, unprotected = 0, floods = 0, warnings = 0, falseAlarms = 0, trustSum = 0;
+
+  for (let h = 0, i = 0; h &lt; histories; h++) {
+    let trust = settings.TRUST_START;
+    for (let e = 0; e &lt; settings.EVENTS; e++, i++) {
+      const flood = (events[i] &amp; 1) === 1;
+      const warned = thresholdNumber &lt; (events[i] &gt;&gt; 1);
+      const acting = warned ? trust : 0;
+
+      cost += acting * settings.COST_ACT;
+      if (flood) {
+        floods++;
+        cost += (1 - acting) * settings.COST_FLOOD;
+        unprotected += 1 - acting;
+      }
+      if (warned) {
+        warnings++;
+        if (!flood) falseAlarms++;
+        trust = nextTrust(trust, flood, trustLost, settings);
+      }
+      trustSum += trust;
+    }
+  }
+
+  return {
+    cost: cost / histories,                 // total cost per person, average history
+    warnings: warnings / histories,
+    falseAlarms: falseAlarms / histories,
+    trust: trustSum / events.length,        // average share who trust a warning
+    unprotected: unprotected / floods,      // share unprotected in an average flood
+  };
+}
+
+if (typeof module !== &quot;undefined&quot;) module.exports = { nextTrust, unpackEvents, runModel };
+</pre></details>
+<details><summary>site/app.js</summary><pre>/* app.js - connects the sliders to the model and shows the numbers. */
+(function () {
+  const $ = (id) =&gt; document.getElementById(id);
+  const { settings, thresholds, best, simple, events: packed } = CRY_WOLF_DATA;
+  const events = unpackEvents(packed);
+  const percent = (x) =&gt; Math.round(x * 100) + &quot;%&quot;;
+  const whole = (x) =&gt; Math.round(x).toLocaleString(&quot;en-US&quot;);
+  const slider = $(&quot;threshold&quot;), lost = $(&quot;lost&quot;);
+
+  slider.min = 0;
+  slider.max = thresholds.length - 1;
+  $(&quot;events&quot;).textContent = whole(settings.EVENTS);
+  $(&quot;histories&quot;).textContent = whole(events.length / settings.EVENTS);
+
+  function setBar(id, share) { $(id).style.width = (share * 100) + &quot;%&quot;; }
+
+  function show() {
+    const place = Number(slider.value), trustLost = Number(lost.value) / 100;
+    const now = runModel(events, place, trustLost, settings);
+
+    for (const [input, text] of [[slider, percent(thresholds[place])], [lost, percent(trustLost)]]) {
+      $(input.id + &quot;-value&quot;).textContent = text;
+      input.setAttribute(&quot;aria-valuetext&quot;, text);
+      input.style.setProperty(&quot;--fill&quot;, (100 * (input.value - input.min) / (input.max - input.min)) + &quot;%&quot;);
+    }
+    $(&quot;warnings&quot;).textContent = whole(now.warnings);
+    $(&quot;warnings-detail&quot;).textContent = whole(now.falseAlarms) + &quot; of them are false alarms&quot;;
+    $(&quot;trust&quot;).textContent = percent(now.trust);
+    $(&quot;unprotected&quot;).textContent = percent(now.unprotected);
+    setBar(&quot;warnings-bar&quot;, now.warnings / settings.EVENTS);
+    setBar(&quot;trust-bar&quot;, now.trust);
+    setBar(&quot;unprotected-bar&quot;, now.unprotected);
+
+    // Compare with the simple rule, on the same events.
+    const rule = runModel(events, thresholds.indexOf(simple), trustLost, settings);
+    const gap = Math.round(now.cost) - Math.round(rule.cost);
+    const versus = gap === 0 ? &quot;the same as&quot; : whole(Math.abs(gap)) + (gap &lt; 0 ? &quot; less than&quot; : &quot; more than&quot;);
+    $(&quot;cost&quot;).textContent = &quot;Total cost: &quot; + whole(now.cost) + &quot; points per person. &quot; +
+      (thresholds[place] === simple ? &quot;This is the simple &quot; + percent(simple) + &quot; rule.&quot;
+        : &quot;That is &quot; + versus + &quot; the simple &quot; + percent(simple) + &quot; rule.&quot;);
+  }
+
+  // Redraw at most once per screen refresh, so dragging stays smooth.
+  let waiting = false;
+  function soon() {
+    if (waiting) return;
+    waiting = true;
+    requestAnimationFrame(() =&gt; { waiting = false; show(); });
+  }
+
+  function reset() {
+    slider.value = thresholds.indexOf(best);
+    lost.value = Math.round(settings.TRUST_LOST * 100);
+    show();
+  }
+
+  slider.addEventListener(&quot;input&quot;, soon);
+  lost.addEventListener(&quot;input&quot;, soon);
+  $(&quot;reset&quot;).addEventListener(&quot;click&quot;, reset);
+  // Tap a chart: it grows in place instead of opening a new page.
+  document.querySelectorAll(&quot;figure a&quot;).forEach((a) =&gt; a.addEventListener(&quot;click&quot;, (event) =&gt; {
+    event.preventDefault();
+    a.classList.toggle(&quot;big&quot;);
+  }));
+
+  $(&quot;panel&quot;).hidden = false;
+  reset();
+})();
+</pre></details>
+</main>
+</body>
+</html>

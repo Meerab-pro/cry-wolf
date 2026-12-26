@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cry Wolf: how many warnings are too many?</title>
+  <meta name="claude:search" content="A one-page website about a student maths model of flood warnings and trust. Two sliders set how sure a city is before it warns and how much trust each false alarm costs, and show warnings sent, trust and people left unprotected. Clean white design with three charts, a full report page and the code.">
+  <meta name="description" content="A student maths model about flood warnings and trust.">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <p class="notice"><strong>This is a student model, not real emergency advice.</strong> If you get a real warning, follow it.</p>
+
+  <main>
+    <!-- Numbers inside data-check are compared with the Python model by test_site.py. -->
+    <header class="hero">
+      <h1>How many warnings are too many?</h1>
+      <p class="answer">In our model, a city should warn when the chance of a flood is about <strong data-check="best">10%</strong> or more, because warning more easily than that uses up people’s trust.</p>
+    </header>
+
+    <section aria-labelledby="try-title">
+      <h2 id="try-title">Try it yourself</h2>
+      <p class="lead">You are the city. Move the sliders and see what happens over <span id="events">400</span> storms.</p>
+
+      <noscript><p class="lead">The sliders need JavaScript. The charts and the report below work without it.</p></noscript>
+
+      <div class="panel" id="panel" hidden>
+        <div class="sliders">
+          <div class="slider">
+            <label for="threshold">Warn when the flood chance is at least</label>
+            <output for="threshold" id="threshold-value"></output>
+            <input type="range" id="threshold" step="1">
+            <p class="ends"><span>Warn easily</span><span>Wait until surer</span></p>
+          </div>
+          <div class="slider">
+            <label for="lost">Trust lost after each false alarm</label>
+            <output for="lost" id="lost-value"></output>
+            <input type="range" id="lost" min="0" max="20" step="1">
+            <p class="ends"><span>People don’t mind</span><span>People stop listening</span></p>
+          </div>
+        </div>
+
+        <div class="results">
+          <div class="result">
+            <h3>Warnings sent</h3>
+            <p class="number" id="warnings"></p>
+            <div class="bar"><i id="warnings-bar" class="blue"></i></div>
+            <p class="detail" id="warnings-detail"></p>
+          </div>
+          <div class="result">
+            <h3>People who trust them</h3>
+            <p class="number" id="trust"></p>
+            <div class="bar"><i id="trust-bar" class="green"></i></div>
+            <p class="detail">on average, over all the storms</p>
+          </div>
+          <div class="result">
+            <h3>Left unprotected</h3>
+            <p class="number" id="unprotected"></p>
+            <div class="bar"><i id="unprotected-bar" class="orange"></i></div>
+            <p class="detail">of people, in an average flood</p>
+          </div>
+        </div>
+
+        <p class="cost" id="cost" aria-live="polite"></p>
+        <button type="button" id="reset">Back to our main case</button>
+      </div>
+      <p class="small">Each move of a slider runs <span id="histories">2,000</span> made-up histories with the same rules as our Python model. Every starting number is an assumption, not a measurement.</p>
+    </section>
+
+    <section aria-labelledby="charts-title">
+      <h2 id="charts-title">What we found</h2>
+      <figure>
+        <figcaption>The total cost is lowest when the city warns at about <span data-check="best">10%</span>, not at the <span data-check="simple">5%</span> that a simple rule gives.</figcaption>
+        <a href="charts/1_total_cost.png"><img src="charts/1_total_cost.png" width="1440" height="880" alt="Line chart of total cost for each warning threshold. The main case is cheapest at about 10%."></a>
+      </figure>
+      <figure>
+        <figcaption>If the city warns too easily, trust falls and stays low.</figcaption>
+        <a href="charts/2_trust_over_time.png"><img src="charts/2_trust_over_time.png" loading="lazy" width="1440" height="800" alt="Two line charts of trust over time. Trust settles lower when the city warns at 2% than when it warns at 20%."></a>
+      </figure>
+      <figure>
+        <figcaption>The costs and the trust numbers change the answer most, and trust lost is the one we know least about.</figcaption>
+        <a href="charts/3_what_matters.png"><img src="charts/3_what_matters.png" loading="lazy" width="1440" height="860" alt="Chart of how far the best threshold moves when each number is halved or doubled. The two costs move it most, then trust lost and trust regained."></a>
+      </figure>
+      <p class="small">Tap a chart to make it bigger, then slide it sideways. Tap again to go back.</p>
+    </section>
+
+    <section class="more" aria-labelledby="more-title">
+      <h2 id="more-title">Read more</h2>
+      <p class="lead">See our assumptions, checks, sources and limits, or look at the code behind the model.</p>
+      <p class="links">
+        <a class="button" href="report.html">Read the full report</a>
+        <a class="button plain" href="code.html">See the code</a>
+      </p>
+    </section>
+  </main>
+
+  <footer>Cry Wolf is a student maths project. The costs, trust numbers and flood chances are assumptions. AI helped to build it.</footer>
+
+  <script src="data.js"></script>
+  <script src="model.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
